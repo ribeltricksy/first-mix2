@@ -56,6 +56,7 @@ header p{max-width:60ch;font-size:14px;color:var(--dim)}
 .deck button{background:#323237;color:var(--cream);padding:4px}
 .deck button:hover{background:#45454c}
 .deck button.on{background:var(--c);color:#1d1512}
+.deck .stem button{font-size:15px}.deck .stem button:disabled{opacity:.75;cursor:progress}
 .deck .play{background:var(--c);color:#1d1512;font-weight:700}.deck .play:hover{background:var(--c);filter:brightness(1.1)}
 .lab{display:flex;justify-content:space-between;gap:6px;font-size:13px;color:var(--dim)}
 .lab output{color:var(--cream);font-variant-numeric:tabular-nums}
@@ -209,6 +210,7 @@ const deck=k=>`<section class="deck ${k}" id="${k}" aria-label="Deck ${k}">
 <div><div class="lab">Hot cues<button id="${k}-clear" style="min-height:28px;font-size:13px;padding:0 8px">Clear</button></div><div class="row hc" id="${k}-hot" style="margin-top:4px">${[1,2,3,4].map(n=>`<button data-hot="${n-1}" aria-label="Hot cue ${n}, deck ${k}">${n}</button>`).join('')}</div></div>
 <div><div class="lab">Loop, in beats</div><div class="row hc" id="${k}-loop" style="margin-top:4px">${[1,2,4,8].map(n=>`<button data-loop="${n}" aria-pressed="false" aria-label="Loop ${n} beats, deck ${k}">${n}</button>`).join('')}</div></div>
 <div class="row"><button id="${k}-echo" aria-pressed="false">Echo</button></div>
+<div id="${k}-stembox"><div class="lab">Vocals and instrumental</div><div class="row stem" style="margin-top:4px"><button id="${k}-split">Split vocals</button><button id="${k}-voc" aria-pressed="true" hidden>Vocals</button><button id="${k}-ins" aria-pressed="true" hidden>Instrumental</button></div></div>
 <div><div class="lab">Fix the BPM</div><div class="row" id="${k}-fix" style="margin-top:4px"><button data-fix=".5" aria-label="Halve BPM">½</button><button data-fix="tap">Tap</button><button data-fix="2" aria-label="Double BPM">2×</button></div></div>
 </section>`;
 const EQ=[['high','High (treble)'],['mid','Mid'],['low','Low (bass)'],['filter','Filter']];
@@ -224,8 +226,8 @@ const master=ctx.createGain(),lim=ctx.createDynamicsCompressor();
 lim.threshold.value=-3;lim.ratio.value=20;lim.attack.value=.002;lim.release.value=.12;master.connect(lim).connect(ctx.destination);
 const biq=(type,f,q)=>{const n=ctx.createBiquadFilter();n.type=type;n.frequency.value=f;if(q)n.Q.value=q;return n};
 const glide=(p,v,t=.015)=>p.setTargetAtTime(v,ctx.currentTime,t);
-const mk=k=>{const d={k,buf:null,p:0,t:0,on:false,rate:1,bpm:120,off:0,cue:0,hot:[null,null,null,null],loop:null,loopN:0,sync:false,echo:false,src:null,taps:[],taken:0};
- d.inp=ctx.createGain();d.low=biq('lowshelf',250);d.mid=biq('peaking',1000,.6);d.high=biq('highshelf',3500);d.lp=biq('lowpass',20000,.8);d.hp=biq('highpass',10,.8);
+const mk=k=>{const d={k,buf:null,p:0,t:0,on:false,rate:1,bpm:120,off:0,cue:0,hot:[null,null,null,null],loop:null,loopN:0,sync:false,echo:false,src:null,src2:null,st:null,stV:true,stI:true,taps:[],taken:0};
+ d.inp=ctx.createGain();d.gV=ctx.createGain();d.gI=ctx.createGain();d.gV.connect(d.inp);d.gI.connect(d.inp);d.low=biq('lowshelf',250);d.mid=biq('peaking',1000,.6);d.high=biq('highshelf',3500);d.lp=biq('lowpass',20000,.8);d.hp=biq('highpass',10,.8);
  d.vol=ctx.createGain();d.xg=ctx.createGain();d.an=ctx.createAnalyser();d.an.fftSize=1024;d.lev=new Float32Array(1024);
  d.send=ctx.createGain();d.send.gain.value=0;d.dly=ctx.createDelay(2);d.dly.delayTime.value=.37;d.fb=ctx.createGain();d.fb.gain.value=.55;
  d.inp.connect(d.low).connect(d.mid).connect(d.high).connect(d.lp).connect(d.hp).connect(d.vol);
@@ -236,22 +238,25 @@ const D={A:mk('A'),B:mk('B')},other=d=>D[d.k==='A'?'B':'A'];
 /* ---------- deck engine ---------- */
 const pos=d=>{if(!d.on)return d.p;let p=d.p+(ctx.currentTime-d.t)*d.rate;if(d.loop&&p>=d.loop[1])p=d.loop[0]+(p-d.loop[0])%(d.loop[1]-d.loop[0]);return Math.min(p,d.buf.duration)};
 const mark=d=>{d.p=pos(d);d.t=ctx.currentTime};
-const kill=d=>{if(d.src){d.src.onended=null;try{d.src.stop()}catch(e){}d.src.disconnect();d.src=null}};
-const fire=d=>{kill(d);const s=ctx.createBufferSource();s.buffer=d.buf;s.playbackRate.value=d.rate;if(d.loop){s.loop=true;s.loopStart=d.loop[0];s.loopEnd=d.loop[1]}
- s.connect(d.inp);s.onended=()=>{if(d.src===s){d.on=false;d.p=0;d.src=null;ui(d);say(`Deck ${d.k} reached the end of the song.`)}};d.src=s;d.t=ctx.currentTime;d.on=true;s.start(0,d.p)};
+/* a split song plays as two sources, vocals and instrumental, started together */
+const parts=d=>d.st?[[d.st.voc,d.gV],[d.st.ins,d.gI]]:[[d.buf,d.inp]];
+const both=(d,f)=>{for(const s of[d.src,d.src2])if(s)f(s)};
+const kill=d=>{both(d,s=>{s.onended=null;try{s.stop()}catch(e){}s.disconnect()});d.src=d.src2=null};
+const fire=d=>{kill(d);const[s,s2]=parts(d).map(([b,dst])=>{const s=ctx.createBufferSource();s.buffer=b;s.playbackRate.value=d.rate;if(d.loop){s.loop=true;s.loopStart=d.loop[0];s.loopEnd=d.loop[1]}s.connect(dst);return s});
+ s.onended=()=>{if(d.src===s){kill(d);d.on=false;d.p=0;ui(d);say(`Deck ${d.k} reached the end of the song.`)}};d.src=s;d.src2=s2||null;d.t=ctx.currentTime;d.on=true;const at=ctx.currentTime;s.start(at,d.p);s2?.start(at,d.p)};
 const align=d=>{const o=other(d);if(!o.on||!d.buf)return;const fr=x=>x-Math.floor(x),b=60/d.bpm,mult=d.bpm*d.rate/(o.bpm*o.rate);
  let dl=fr((pos(o)-o.off)*o.bpm/60*mult)-fr((pos(d)-d.off)/b);dl-=Math.round(dl);mark(d);d.p+=dl*b;if(d.p<0)d.p+=b;if(d.loop){const L=d.loop[1]-d.loop[0];while(d.p>=d.loop[1])d.p-=L;while(d.p<d.loop[0])d.p+=L}};
 const play=async d=>{if(!d.buf)return say(`Deck ${d.k} is empty. Load a song from the library below.`);if(ctx.state!=='running')await ctx.resume();if(d.on)return;if(d.p>=d.buf.duration-.05)d.p=0;if(d.sync)align(d);fire(d);ui(d)};
 const pause=d=>{mark(d);d.on=false;kill(d);ui(d)};
 const seek=(d,p)=>{if(!d.buf)return;const on=d.on;mark(d);d.p=clamp(p,0,d.buf.duration-.05);if(d.loop&&(d.p<d.loop[0]||d.p>=d.loop[1]))setLoop(d,0);if(on)fire(d);ui(d)};
-const setRate=(d,r)=>{mark(d);d.rate=r;if(d.src)d.src.playbackRate.value=r;$(d.k+'-tempo').value=(r-1)*100;d.dly.delayTime.setTargetAtTime(clamp(45/(d.bpm*r),.1,1.5),ctx.currentTime,.05);ui(d)};
+const setRate=(d,r)=>{mark(d);d.rate=r;both(d,s=>s.playbackRate.value=r);$(d.k+'-tempo').value=(r-1)*100;d.dly.delayTime.setTargetAtTime(clamp(45/(d.bpm*r),.1,1.5),ctx.currentTime,.05);ui(d)};
 const matchTo=d=>{const o=other(d),t=o.bpm*o.rate;let best=null;for(const m of[1,.5,2]){const r=t*m/d.bpm;if(r>=.839&&r<=1.161&&(best===null||Math.abs(r-1)<Math.abs(best-1)))best=r}return best};
 const syncOn=d=>{const o=other(d);if(!d.buf||!o.buf)return say('Load a song on both decks before using Sync.');const r=matchTo(d);
  if(r===null)return say(`These songs are too far apart to sync (${(d.bpm).toFixed(0)} and ${(o.bpm*o.rate).toFixed(0)} BPM). Pick two that are closer.`);
  d.sync=true;o.sync=false;setRate(d,r);if(d.on&&o.on){align(d);fire(d)}ui(d);ui(o);say(`Deck ${d.k} now matches deck ${o.k} at ${(d.bpm*d.rate).toFixed(1)} BPM.`)};
 const syncOff=d=>{d.sync=false;ui(d)};
 const follow=d=>{const o=other(d);if(o.sync){const r=matchTo(o);if(r===null)syncOff(o);else{setRate(o,r);if(o.on&&d.on){align(o);fire(o)}}}};
-const setLoop=(d,n)=>{if(!d.buf)return;mark(d);if(!n||d.loopN===n){d.loop=null;d.loopN=0;if(d.src)d.src.loop=false}
+const setLoop=(d,n)=>{if(!d.buf)return;mark(d);if(!n||d.loopN===n){d.loop=null;d.loopN=0;both(d,s=>s.loop=false)}
  else{const b=60/d.bpm;let s=d.loop?d.loop[0]:d.off+Math.floor((d.p-d.off)/b+.02)*b;s=Math.max(0,s);if(s+n*b>d.buf.duration)return say('Too close to the end of the song for that loop.');
   d.loop=[s,s+n*b];d.loopN=n;if(d.p>=d.loop[1])d.p=s+(d.p-s)%(n*b);if(d.on)fire(d)}ui(d)};
 const cueBtn=d=>{if(!d.buf)return;if(d.on){pause(d);if(d.loop)setLoop(d,0);d.p=d.cue}else{d.cue=d.p;say(`Cue point set on deck ${d.k} at ${fmt(d.cue)}. Press Cue while playing to jump back here.`)}ui(d)};
@@ -291,18 +296,18 @@ const synth=t=>{const sr=44100,beat=60/t.bpm,st=beat/4,bars=48,N=Math.ceil(bars*
 const demos=DEMO.map(d=>({id:d.id,name:d.name,sub:d.sub,bpm:d.bpm,demo:d}));
 let gone=[];try{gone=JSON.parse(localStorage.getItem('first-mix-removed'))||[]}catch(e){}
 const songs=demos.filter(d=>!gone.includes(d.id)),keepGone=()=>{try{localStorage.setItem('first-mix-removed',JSON.stringify(gone))}catch(e){}};
-let db=null;const store=(mode,f)=>{try{if(db)f(db.transaction('s',mode).objectStore('s'))}catch(e){}};
-try{const r=indexedDB.open('first-mix',1);r.onupgradeneeded=()=>r.result.createObjectStore('s',{keyPath:'id'});r.onsuccess=()=>{db=r.result;store('readonly',s=>{const q=s.getAll();q.onsuccess=()=>{for(const o of q.result)songs.push({...o,sub:'Your song'});list()}})};r.onerror=()=>{}}catch(e){}
+let db=null;const store=(mode,f)=>{try{if(db)f(db.transaction('s',mode).objectStore('s'))}catch(e){}},stemDB=(mode,f)=>{try{if(db)f(db.transaction('stems',mode).objectStore('stems'))}catch(e){}};
+try{const r=indexedDB.open('first-mix',2);r.onupgradeneeded=()=>{const n=r.result.objectStoreNames;if(!n.contains('s'))r.result.createObjectStore('s',{keyPath:'id'});if(!n.contains('stems'))r.result.createObjectStore('stems',{keyPath:'id'})};r.onsuccess=()=>{db=r.result;for(const k of'AB')if(D[k].song&&!D[k].st)reuse(D[k]);store('readonly',s=>{const q=s.getAll();q.onsuccess=()=>{for(const o of q.result)songs.push({...o,sub:'Your song'});list()}})};r.onerror=()=>{}}catch(e){}
 const list=()=>{const q=$('find').value.trim().toLowerCase(),r=songs.filter(s=>s.name.toLowerCase().includes(q));
  $('songs').innerHTML=r.map(s=>`<li data-id="${esc(s.id)}"><div><strong>${esc(s.name)}</strong><small>${esc(s.sub)}</small></div><em>${s.bpm?Math.round(s.bpm)+' BPM':'–'}</em><span><button class="x" data-del aria-label="Delete ${esc(s.name)}">Delete</button><button class="a" data-to="A" aria-label="Load ${esc(s.name)} on deck A">Load A</button><button class="b" data-to="B" aria-label="Load ${esc(s.name)} on deck B">Load B</button></span></li>`).join('')||`<li>${songs.length?'No songs match that search.':'Your library is empty. Press Add your songs to start.'}</li>`;$('restore').hidden=!gone.length};
 const load=async(s,k)=>{const d=D[k],tk=++d.taken;say(`Loading ${s.name}…`);await new Promise(r=>setTimeout(r,20));
  let buf;try{buf=s.demo?(s.buf||(s.buf=synth(s.demo))):await ctx.decodeAudioData(await s.file.arrayBuffer())}catch(e){return say(`${s.name} couldn't be read. It may be copy-protected or in a format this browser doesn't support. Try an MP3.`)}
  if(tk!==d.taken)return;const an=s.demo?{bpm:s.demo.bpm,off:0}:s.an||(s.an=analyse(buf));if(!s.bpm){s.bpm=an.bpm;if(s.file)store('readwrite',o=>o.put({id:s.id,name:s.name,file:s.file,bpm:s.bpm}));list()}
- if(d.on)mark(d);d.on=false;kill(d);Object.assign(d,{buf,song:s,bpm:an.bpm,off:an.off,p:0,cue:0,hot:[null,null,null,null],loop:null,loopN:0,sync:false,rate:1,pk:peaks(buf),ov:null});setRate(d,1);$(k+'-title').textContent=s.name;ui(d);say(`${s.name} is on deck ${k}.`)};
+ if(d.on)mark(d);d.on=false;kill(d);Object.assign(d,{buf,song:s,bpm:an.bpm,off:an.off,p:0,cue:0,hot:[null,null,null,null],loop:null,loopN:0,sync:false,rate:1,pk:peaks(buf),ov:null,st:null,stV:true,stI:true});d.gV.gain.value=d.gI.gain.value=1;setRate(d,1);$(k+'-title').textContent=s.name;ui(d);say(`${s.name} is on deck ${k}.`);reuse(d)};
 const addFiles=fs=>{const ok=[...fs].filter(f=>/^audio|^video\/mp4/.test(f.type)||/\.(mp3|wav|flac|ogg|m4a|aac)$/i.test(f.name));if(!ok.length)return say('Those files are not audio. Try MP3, WAV, M4A or FLAC.');
  for(const f of ok){const s={id:'u'+Date.now()+Math.random().toString(36).slice(2,7),name:f.name.replace(/\.[^.]+$/,''),sub:'Your song',file:f};songs.unshift(s);store('readwrite',o=>o.put({id:s.id,name:s.name,file:f}))}$('find').value='';list();say(`Added ${ok.length} ${ok.length>1?'songs':'song'}. Press Load A or Load B to put one on a deck.`);$('lib').scrollIntoView({block:'nearest'})};
 $('add').onclick=()=>$('files').click();$('files').onchange=e=>{addFiles(e.target.files);e.target.value=''};$('find').oninput=list;
-$('songs').onclick=e=>{const b=e.target.closest('button');if(!b)return;const id=b.closest('li').dataset.id,s=songs.find(s=>s.id===id);if(b.dataset.to)load(s,b.dataset.to);else{songs.splice(songs.indexOf(s),1);if(s.demo){gone.push(id);keepGone()}else store('readwrite',o=>o.delete(id));list();say(`${s.name} was deleted from the library.${s.demo?'':' The original file on your device is untouched.'}`)}};
+$('songs').onclick=e=>{const b=e.target.closest('button');if(!b)return;const id=b.closest('li').dataset.id,s=songs.find(s=>s.id===id);if(b.dataset.to)load(s,b.dataset.to);else{songs.splice(songs.indexOf(s),1);if(s.demo){gone.push(id);keepGone()}else store('readwrite',o=>o.delete(id));stemDB('readwrite',o=>o.delete(id));list();say(`${s.name} was deleted from the library.${s.demo?'':' The original file on your device is untouched.'}`)}};
 $('restore').onclick=()=>{songs.push(...demos.filter(d=>gone.includes(d.id)));gone=[];keepGone();list();say('The practice tracks are back.')};
 /* ---------- editable shortcuts: [{name, links:[[label,url]]}] ---------- */
 const LINKS=[{name:'Find and listen',links:[['YouTube','https://www.youtube.com/'],['Spotify','https://open.spotify.com/'],['SoundCloud','https://soundcloud.com/']]},{name:'MP3 Finder',links:[]}],copy=x=>JSON.parse(JSON.stringify(x));
@@ -352,17 +357,20 @@ for(const i of['xf','A-vol','B-vol','master'])$(i).oninput=fades;$('xf').ondblcl
 const press=(e,v)=>{e.classList.toggle('on',v);e.setAttribute('aria-pressed',v)};
 const ui=d=>{const k=d.k;$(k+'-play').textContent=d.on?'Pause':'Play';press($(k+'-sync'),d.sync);press($(k+'-echo'),d.echo);
  $(k+'-bpm').textContent=d.buf?`${(d.bpm*d.rate).toFixed(1)} BPM (${d.rate>=1?'+':''}${((d.rate-1)*100).toFixed(1)}%)`:'–';
- $(k+'-hot').querySelectorAll('button').forEach((b,i)=>b.classList.toggle('on',d.hot[i]!==null));$(k+'-loop').querySelectorAll('button').forEach(b=>press(b,+b.dataset.loop===d.loopN))};
+ $(k+'-hot').querySelectorAll('button').forEach((b,i)=>b.classList.toggle('on',d.hot[i]!==null));$(k+'-loop').querySelectorAll('button').forEach(b=>press(b,+b.dataset.loop===d.loopN));stemUI(d)};
 const scrub=(el,d,per)=>{let last=null,was=false,ang=0;const A=e=>{const r=el.getBoundingClientRect();return Math.atan2(e.clientY-r.top-r.height/2,e.clientX-r.left-r.width/2)};
  el.onpointerdown=e=>{if(!d.buf)return;el.setPointerCapture(e.pointerId);last=e.clientX;ang=A(e);was=d.on;if(was)pause(d)};
  el.onpointermove=e=>{if(last===null)return;let dt;if(per)dt=-(e.clientX-last)*per()/el.clientWidth;else{const a=A(e);let q=a-ang;q-=2*Math.PI*Math.round(q/2/Math.PI);ang=a;dt=q/(2*Math.PI)*1.8}last=e.clientX;d.p=clamp(d.p+dt,0,d.buf.duration-.05);if(d.loop)setLoop(d,0);
-  if(ctx.state==='running'&&Math.abs(dt)>.004){const s=ctx.createBufferSource(),g=ctx.createGain(),n=ctx.currentTime;s.buffer=d.buf;g.gain.setValueAtTime(0,n);g.gain.linearRampToValueAtTime(.8,n+.008);g.gain.linearRampToValueAtTime(0,n+.06);s.connect(g).connect(d.inp);s.start(n,d.p,.07)}};
+  if(ctx.state==='running'&&Math.abs(dt)>.004)for(const[b,dst]of parts(d)){const s=ctx.createBufferSource(),g=ctx.createGain(),n=ctx.currentTime;s.buffer=b;g.gain.setValueAtTime(0,n);g.gain.linearRampToValueAtTime(.8,n+.008);g.gain.linearRampToValueAtTime(0,n+.06);s.connect(g).connect(dst);s.start(n,d.p,.07)}};
  el.onpointerup=el.onpointercancel=()=>{if(last===null)return;last=null;if(was)play(d)}};
 for(const k of'AB'){const d=D[k];$(k+'-play').onclick=()=>d.on?pause(d):play(d);$(k+'-cue').onclick=()=>cueBtn(d);$(k+'-sync').onclick=()=>d.sync?syncOff(d):syncOn(d);
  $(k+'-tempo').oninput=e=>{d.sync=false;setRate(d,1+e.target.value/100);follow(d)};$(k+'-tempo').ondblclick=()=>{d.sync=false;setRate(d,1);follow(d)};
  $(k+'-hot').onclick=e=>{const b=e.target.closest('button');if(b)hot(d,+b.dataset.hot)};$(k+'-clear').onclick=()=>{d.hot=[null,null,null,null];ui(d)};
  $(k+'-loop').onclick=e=>{const b=e.target.closest('button');if(b)setLoop(d,+b.dataset.loop)};
  $(k+'-echo').onclick=()=>{d.echo=!d.echo;glide(d.send.gain,d.echo?.6:0);ui(d)};
+ $(k+'-split').onclick=()=>splitDeck(d);
+ $(k+'-voc').onclick=()=>{d.stV=!d.stV;glide(d.gV.gain,d.stV?1:0,.01);ui(d);say(d.stV?`Deck ${k} vocals are back.`:`Deck ${k} vocals are off, so you hear the instrumental.`)};
+ $(k+'-ins').onclick=()=>{d.stI=!d.stI;glide(d.gI.gain,d.stI?1:0,.01);ui(d);say(d.stI?`Deck ${k} instrumental is back.`:`Deck ${k} instrumental is off, so you hear just the vocals.`)};
  $(k+'-fix').onclick=e=>{const v=e.target.dataset.fix;if(!v||!d.buf)return;mark(d);if(v==='tap'){const n=performance.now();if(n-(d.taps.at(-1)||0)>2500)d.taps=[];d.taps.push(n);if(d.taps.length<4)return say(`Keep tapping on the beat (${d.taps.length} of 4).`);d.bpm=clamp(60000*(d.taps.length-1)/(n-d.taps[0])/d.rate,50,220);if(d.on)d.off=pos(d)%(60/d.bpm)}else d.bpm=clamp(d.bpm*v,50,220);
   if(d.loop)setLoop(d,0);d.sync=false;d.song.bpm=d.bpm;d.song.an={bpm:d.bpm,off:d.off};setRate(d,d.rate);list();say(`Deck ${k} is now set to ${d.bpm.toFixed(1)} BPM.`)};
  scrub($(k+'-plat'),d);scrub($('w'+k),d,()=>8*d.rate);
@@ -388,6 +396,39 @@ let solo=null,kept=null;for(const b of document.querySelectorAll('[data-solo]'))
  if(solo===n){all.forEach((x,i)=>setK('A-'+x,kept[i]));solo=null;say('Deck A is back to normal.')}else{solo=n;all.forEach(x=>setK('A-'+x,x===n?0:-1));if(D.A.buf&&!D.A.on){if(D.A.p<34&&D.A.song.demo)D.A.p=32*60/D.A.bpm*2;play(D.A)}say(`Hearing only the ${b.querySelector('b').textContent.toLowerCase()} on deck A.`)}
  for(const e of document.querySelectorAll('[data-solo]')){e.classList.toggle('on',e.dataset.solo===solo);e.setAttribute('aria-pressed',e.dataset.solo===solo)}};
 
+/* ---------- vocals and instrumental (stem separation in stems.js, on this device) ---------- */
+const SSR=44100,SP={w:null,jobs:new Map(),n:0,t:0};
+const to44=async buf=>{if(buf.sampleRate===SSR&&buf.numberOfChannels===2)return[buf.getChannelData(0).slice(),buf.getChannelData(1).slice()];
+ const oc=new(window.OfflineAudioContext||window.webkitOfflineAudioContext)(2,Math.max(1,Math.round(buf.duration*SSR)),SSR),s=oc.createBufferSource();s.buffer=buf;s.connect(oc.destination);s.start();const r=await oc.startRendering();return[r.getChannelData(0).slice(),r.getChannelData(1).slice()]};
+const spWorker=()=>{clearTimeout(SP.t);if(!SP.w){SP.w=new Worker('stems.js',{type:'module'});
+ SP.w.onmessage=({data:m})=>{const j=SP.jobs.get(m.job);if(!j)return;if(m.type==='progress')return j.prog(m);SP.jobs.delete(m.job);m.type==='done'?j.ok(m):j.no(new Error(m.message));spIdle()};
+ SP.w.onerror=e=>{e.preventDefault?.();for(const j of SP.jobs.values())j.no(new Error(e.message||'the splitter stopped'));SP.jobs.clear();SP.w?.terminate();SP.w=null}}return SP.w};
+/* the splitter holds a lot of memory, so it closes 10 seconds after its last song */
+const spIdle=()=>{if(SP.jobs.size)return;clearTimeout(SP.t);SP.t=setTimeout(()=>{if(!SP.jobs.size&&SP.w){SP.w.terminate();SP.w=null}},10000)};
+const spRun=(L,R,prog)=>new Promise((ok,no)=>{const job=++SP.n;SP.jobs.set(job,{ok,no,prog});spWorker().postMessage({type:'split',job,left:L,right:R},[L.buffer,R.buffer])});
+const decks=s=>['A','B'].map(k=>D[k]).filter(d=>d.song===s);
+const stemBuf=a=>{const b=ctx.createBuffer(2,a[0].length,SSR);b.copyToChannel(a[0],0);b.copyToChannel(a[1],1);return b};
+const useStems=(d,st)=>{if(d.st===st)return;const on=d.on;if(on)mark(d);d.st=st;d.stV=d.stI=true;d.gV.gain.value=d.gI.gain.value=1;if(on)fire(d);ui(d)};
+const stemUI=d=>{const k=d.k,s=d.song,b=$(k+'-split');b.hidden=!!d.st;$(k+'-voc').hidden=$(k+'-ins').hidden=!d.st;press($(k+'-voc'),d.stV);press($(k+'-ins'),d.stI);
+ b.disabled=!!s?.splitting;b.textContent=s?.splitting?(s.splitting.stage==='download'?'Downloading ':'Splitting ')+Math.round(s.splitting.pct)+'%':'Split vocals'};
+/* a song already split (on the other deck, or saved in this browser) comes back without splitting again */
+const reuse=d=>{const s=d.song,o=other(d);if(o.song===s&&o.st)return useStems(d,o.st);
+ stemDB('readonly',os=>{const q=os.get(s.id);q.onsuccess=async()=>{const r=q.result;if(!r||d.song!==s||d.st)return;try{const[L,R]=await to44(d.buf),n=Math.min(L.length,r.n),v=[new Float32Array(n),new Float32Array(n)];
+  for(let c=0;c<2;c++){const x=r.v[c],m=c?R:L;for(let i=0;i<n;i++){v[c][i]=x[i]/32767;m[i]-=v[c][i]}}
+  const st={voc:stemBuf(v),ins:stemBuf([L.subarray(0,n),R.subarray(0,n)])};for(const e of decks(s))if(!e.st)useStems(e,st)}catch(e){}}})};
+const splitDeck=async d=>{const s=d.song;if(!d.buf)return say(`Deck ${d.k} is empty. Load a song first, then press Split vocals.`);if(s.splitting||d.st)return;if(d.buf.duration>900)return say(`${s.name} is too long to split on this device. Try a song under 15 minutes.`);
+ s.splitting={stage:'split',pct:0};for(const e of decks(s))stemUI(e);
+ const first=!SP.ready;say(first?`Splitting ${s.name}. The first time, First Mix downloads its vocal splitter (about 50 MB, once).`:`Splitting ${s.name} into vocals and instrumental. You can keep mixing while it works.`);
+ try{const buf=d.buf,[L,R]=await to44(buf);
+  const r=await spRun(L,R,m=>{s.splitting={stage:m.stage,pct:100*m.done/m.total};if(m.stage==='split')SP.ready=true;for(const e of decks(s))stemUI(e)});
+  const st={voc:stemBuf(r.vocals),ins:stemBuf(r.music)};r.music=null;
+  const q=r.vocals.map(x=>{const y=new Int16Array(x.length);for(let i=0;i<x.length;i++)y[i]=Math.max(-32767,Math.min(32767,Math.round(x[i]*32767)));return y});
+  stemDB('readwrite',o=>o.put({id:s.id,n:q[0].length,v:q}));
+  s.splitting=null;for(const e of decks(s))useStems(e,st);
+  say(`${s.name} is split (took ${Math.round(r.seconds)} s). Turn off Vocals for the instrumental, or turn off Instrumental to hear just the vocals.`)}
+ catch(e){s.splitting=null;for(const e2 of decks(s))stemUI(e2);
+  say(navigator.onLine===false&&!SP.ready?'The vocal splitter needs an internet connection the first time. Connect and try again.':`${s.name} couldn't be split (${e.message}). Try again, or try a shorter song.`)}};
+
 /* ---------- guide ---------- */
 const PARTS=[['Play and Cue','A-play','Play starts and pauses the song. Cue is your bookmark: pause where you want to start, press Cue to save it, and press Cue while playing to jump back there.'],
 ['Turntable','A-plat','Drag the record to move through the song by hand, forwards or back. Use it to find the exact beat you want to start from.'],
@@ -402,7 +443,8 @@ const PARTS=[['Play and Cue','A-play','Play starts and pauses the song. Cue is y
 ['Sync','B-sync','Matches this deck\'s speed and beat to the other one for you. If it sounds wrong, the BPM was probably misread. Use ½, 2× or Tap to fix it.'],
 ['Loop','A-loop','Repeats the last 1, 2, 4 or 8 beats until you press it again. Useful for buying time while you get the next song ready.'],
 ['Hot cues','A-hot','Four saved spots per song. Press once to save, press again to jump. Try saving the first beat of a chorus.'],
-['Echo','A-echo','Repeats the sound in time with the beat. Turn it on for the last few beats of a song, then fade out.']];
+['Echo','A-echo','Repeats the sound in time with the beat. Turn it on for the last few beats of a song, then fade out.'],
+['Vocals and instrumental','A-stembox','Press Split vocals and an AI model separates the singing from the music, right here on your device. Then turn off Vocals to play the instrumental, or turn off Instrumental to hear just the vocals for a remix. The first split downloads the splitter once (about 50 MB). A split takes about a minute, and each song is saved split, so it never needs splitting again.']];
 $('parts').innerHTML=PARTS.map(([t,i,x])=>`<article><h3>${t}</h3><p>${x}</p><button data-show="${i}">Show me</button></article>`).join('');
 let lit=null;const light=id=>{lit?.classList.remove('lit');lit=id?$(id):null;if(lit){lit.classList.add('lit');lit.scrollIntoView({block:'center',behavior:still.matches?'auto':'smooth'})}};
 let lt;$('parts').onclick=e=>{const i=e.target.dataset.show;if(i){light(i);clearTimeout(lt);lt=setTimeout(()=>step<0&&light(null),5000)}};
